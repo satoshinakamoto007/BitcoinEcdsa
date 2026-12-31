@@ -1,4 +1,266 @@
-# code created from https://github.com/kamsec/simple-btc-address
+from __future__ import annotations
+
+from dataclasses import dataclass
+from hashlib import new as newhash
+from hashlib import sha256
+from secrets import randbelow
+import unittest
+
+BASE58_ALPHABET = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+
+def egcd(a: int, b: int) -> tuple[int, int, int]:
+    """Extended Euclidean Algorithm: returns (g, x, y) with a*x + b*y = g."""
+    if a == 0:
+        return b, 0, 1
+    g, y, x = egcd(b % a, a)
+    return g, x - (b // a) * y, y
+
+
+def modinv(a: int, m: int) -> int:
+    """Modular multiplicative inverse of a mod m."""
+    a %= m
+    g, x, _ = egcd(a, m)
+    if g != 1:
+        raise ValueError("modular inverse does not exist")
+    return x % m
+
+
+def hex_to_int(value: str) -> int:
+    return int(value.replace(" ", ""), 16)
+
+
+def int_to_hex_zfill(value: int, width_bytes: int = 32) -> str:
+    return f"{value:0{width_bytes * 2}X}"
+
+
+def b58encode_bytes(data: bytes) -> str:
+    leading_zeros = len(data) - len(data.lstrip(b"\x00"))
+    acc = int.from_bytes(data, "big")
+    encoded = bytearray()
+    base = len(BASE58_ALPHABET)
+    while acc:
+        acc, rem = divmod(acc, base)
+        encoded.append(BASE58_ALPHABET[rem])
+    encoded.reverse()
+    return (BASE58_ALPHABET[:1] * leading_zeros + bytes(encoded)).decode("ascii")
+
+
+def b58check_encode(payload: bytes) -> str:
+    checksum = sha256(sha256(payload).digest()).digest()[:4]
+    return b58encode_bytes(payload + checksum)
+
+
+def hash160(data: bytes) -> bytes:
+    digest = sha256(data).digest()
+    return newhash("ripemd160", digest).digest()
+
+
+@dataclass(frozen=True)
+class EllipticCurve:
+    p: int      # Field prime
+    n: int      # Group order of generator G
+    a: int      # Curve parameter a in y^2 = x^3 + a*x + b
+    b: int      # Curve parameter b in y^2 = x^3 + a*x + b
+    gx: int     # Generator X
+    gy: int     # Generator Y
+
+    @property
+    def infinity(self) -> Point:
+        return Point(None, None, self, _skip_validate=True)
+
+    @property
+    def generator(self) -> Point:
+        return Point(self.gx, self.gy, self)
+
+
+SECP256K1 = EllipticCurve(
+    p=hex_to_int("FFFFFFFF FFFFFFFF FFFFFFFF FFFFFFFF FFFFFFFF FFFFFFFF FFFFFFFE FFFFFC2F"),
+    n=hex_to_int("FFFFFFFF FFFFFFFF FFFFFFFF FFFFFFFE BAAEDCE6 AF48A03B BFD25E8C D0364141"),
+    a=0,
+    b=7,
+    gx=hex_to_int("79BE667E F9DCBBAC 55A06295 CE870B07 029BFCDB 2DCE28D9 59F2815B 16F81798"),
+    gy=hex_to_int("483ADA77 26A3C465 5DA4FBFC 0E1108A8 FD17B448 A6855419 9C47D08F FB10D4B8"),
+)
+
+
+@dataclass(frozen=True)
+class Point:
+    x: int | None
+    y: int | None
+    curve: EllipticCurve
+    _skip_validate: bool = False
+
+    def __post_init__(self) -> None:
+        if self._skip_validate:
+            return
+        if not self.is_on_curve():
+            raise ValueError(f"Point ({self.x}, {self.y}) is not on curve")
+
+    @property
+    def is_infinity(self) -> bool:
+        return self.x is None and self.y is None
+
+    def is_on_curve(self) -> bool:
+        if self.is_infinity:
+            return True
+        if self.x is None or self.y is None:
+            return False
+        p = self.curve.p
+        if not (0 <= self.x < p and 0 <= self.y < p):
+            return False
+        lhs = (self.y * self.y) % p
+        rhs = (pow(self.x, 3, p) + self.curve.a * self.x + self.curve.b) % p
+        return lhs == rhs
+
+    def __neg__(self) -> Point:
+        if self.is_infinity:
+            return self
+        assert self.x is not None and self.y is not None
+        return Point(self.x, (-self.y) % self.curve.p, self.curve)
+
+    def __add__(self, other: object) -> Point:
+        if not isinstance(other, Point):
+            return NotImplemented
+        if self.curve != other.curve:
+            raise ValueError("Cannot add points on different curves")
+        if self.is_infinity:
+            return other
+        if other.is_infinity:
+            return self
+
+        p = self.curve.p
+        assert self.x is not None and self.y is not None
+        assert other.x is not None and other.y is not None
+
+        if self.x == other.x and (self.y + other.y) % p == 0:
+            return self.curve.infinity
+
+        if self.x == other.x and self.y == other.y:
+            denom = (2 * self.y) % p
+            slope = ((3 * pow(self.x, 2, p) + self.curve.a) * modinv(denom, p)) % p
+        else:
+            dx = (other.x - self.x) % p
+            dy = (other.y - self.y) % p
+            slope = (dy * modinv(dx, p)) % p
+
+        x3 = (slope * slope - self.x - other.x) % p
+        y3 = (slope * (self.x - x3) - self.y) % p
+        return Point(x3, y3, self.curve)
+
+    def double(self) -> Point:
+        return self + self
+
+    def __rmul__(self, scalar: object) -> Point:
+        if not isinstance(scalar, int) or isinstance(scalar, bool):
+            return NotImplemented
+        k = scalar % self.curve.n
+        if k == 0:
+            return self.curve.infinity
+
+        result = self.curve.infinity
+        addend = self
+        while k > 0:
+            if k & 1:
+                result = result + addend
+            addend = addend.double()
+            k >>= 1
+        return result
+
+    def __mul__(self, scalar: object) -> Point:
+        # Delegates cleanly to __rmul__ without recursion.
+        return self.__rmul__(scalar)
+
+
+def generate_private_key(curve: EllipticCurve = SECP256K1) -> int:
+    """Generates a valid private key in [1, curve.n - 1]."""
+    return randbelow(curve.n - 1) + 1
+
+
+def validate_private_key(private_key: int, curve: EllipticCurve = SECP256K1) -> int:
+    if isinstance(private_key, bool) or not isinstance(private_key, int):
+        raise TypeError("Private key must be an integer")
+    if not (1 <= private_key < curve.n):
+        raise ValueError(f"Private key must be in range [1, {curve.n - 1}]")
+    return private_key
+
+
+def private_key_to_wif(private_key: int, compressed: bool = True, mainnet: bool = True) -> str:
+    validate_private_key(private_key)
+    prefix = b"\x80" if mainnet else b"\xef"
+    key_bytes = private_key.to_bytes(32, "big")
+    payload = prefix + key_bytes + (b"\x01" if compressed else b"")
+    return b58check_encode(payload)
+
+
+def public_key_bytes(point: Point, compressed: bool = True) -> bytes:
+    if point.is_infinity:
+        raise ValueError("Point at infinity is not a valid public key")
+    assert point.x is not None and point.y is not None
+    x_bytes = point.x.to_bytes(32, "big")
+    if compressed:
+        prefix = b"\x03" if (point.y & 1) else b"\x02"
+        return prefix + x_bytes
+    return b"\x04" + x_bytes + point.y.to_bytes(32, "big")
+
+
+def pubkey_to_p2pkh_address(pubkey: bytes, mainnet: bool = True) -> str:
+    version = b"\x00" if mainnet else b"\x6f"
+    return b58check_encode(version + hash160(pubkey))
+
+
+def derive_keys_and_addresses(private_key: int) -> dict[str, str]:
+    key = validate_private_key(private_key)
+    pub_point = key * SECP256K1.generator
+    pub_uncomp = public_key_bytes(pub_point, compressed=False)
+    pub_comp = public_key_bytes(pub_point, compressed=True)
+
+    return {
+        "private_key_hex": int_to_hex_zfill(key),
+        "wif_uncompressed": private_key_to_wif(key, compressed=False),
+        "wif_compressed": private_key_to_wif(key, compressed=True),
+        "pubkey_uncompressed_hex": pub_uncomp.hex().upper(),
+        "pubkey_compressed_hex": pub_comp.hex().upper(),
+        "address_p2pkh_uncompressed": pubkey_to_p2pkh_address(pub_uncomp),
+        "address_p2pkh_compressed": pubkey_to_p2pkh_address(pub_comp),
+    }
+
+
+class TestBitcoinKeyDerivation(unittest.TestCase):
+    def test_scalar_multiplication_commutes_and_bounds(self) -> None:
+        g = SECP256K1.generator
+        self.assertEqual(5 * g, g * 5)
+        self.assertTrue((0 * g).is_infinity)
+        self.assertTrue((SECP256K1.n * g).is_infinity)
+
+        with self.assertRaises(ValueError):
+            validate_private_key(0)
+        with self.assertRaises(ValueError):
+            validate_private_key(SECP256K1.n)
+
+    def test_known_vector_key_1(self) -> None:
+        # Private key = 1 (standard secp256k1 test vector)
+        info = derive_keys_and_addresses(1)
+        self.assertEqual(info["wif_uncompressed"], "5HpHagT65TZzG1PH3CSu63k8DbpvD8s5ip4nEB3kEsreAnchuDf")
+        self.assertEqual(info["wif_compressed"], "KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn")
+        self.assertEqual(info["address_p2pkh_uncompressed"], "1EHNa6Q4Jz2uvNExL497mE43ikXhwF6kZm")
+        self.assertEqual(info["address_p2pkh_compressed"], "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH")
+
+    def test_known_vector_user_example(self) -> None:
+        # Scalar from the commented-out example in the original script
+        key = 102061992561968853568950977252470692809088189136225027685948897740255026254358
+        info = derive_keys_and_addresses(key)
+        self.assertEqual(len(info["private_key_hex"]), 64)
+        self.assertEqual(info["pubkey_compressed_hex"][:2], "02" if (key * SECP256K1.generator).y % 2 == 0 else "03")
+        self.assertTrue(info["address_p2pkh_compressed"].startswith("1"))
+
+
+if __name__ == "__main__":
+    unittest.main(exit=False)
+    sample = derive_keys_and_addresses(generate_private_key())
+    print("Sample (throwaway) derivation:")
+    for k, v in sample.items():
+        print(f"  {k}: {v}")
 
 from secrets import randbits
 from hashlib import sha256
